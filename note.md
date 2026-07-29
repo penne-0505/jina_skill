@@ -48,17 +48,66 @@
 
 ### search_web のパラメータ
 
-- `query`: 文字列または文字列の配列（配列の場合は並列検索になる？要検証）
+- `query`: 文字列または**文字列の配列**。配列を渡すと `parallel_search_web` と同じ並列検索が内部で実行される（公式ドキュメント明記）。モデルによって singleton + 配列か parallel_* か好みが分かれるが、どちらでも機能する。
 - `tbs`: 时间絞り込み。`qdr:h`（1時間）, `qdr:d`（1日）, `qdr:w`（1週間）, `qdr:m`（1ヶ月）, `qdr:y`（1年）
 - `hl`: 言語コード（`ja`, `en`, `zh-cn` 等）
 - `gl`: 国コード
 - `location`: 地名
-- `num`: 1-100（デフォルト30）
+- `num`: 1-100（デフォルト10）。**上限であり、指定件数の返却は保証されない**（公式: "Results are not guaranteed to have the number of results specified in num"）。`num` を上げるとレイテンシ増加・specialized result types（ニュースボックス等）の除外が起きる可能性あり。
+
+### parallel_search_web のパラメータ
+
+- `searches`: オブジェクト配列（最大5件）。各オブジェクトは `query`（必須）, `num`, `tbs`, `hl`, `gl`, `location` を個別に指定可能。
+- 各検索は独立して実行され、結果が `query:` ラベルで区切られて返る。
+
+## 公式仕様の知見（jina.ai/api-dashboard/llm-serp + GitHub jina-ai/MCP より）
+
+### num パラメータの保証
+
+`num` は最大件数の**上限**。指定した件数が返ることは保証されない。実際の観測:
+- `num: 10` → 7〜11件とばらつく
+- `num: 5` → 1件しか返らないこともある（該当結果が少ない場合）
+
+### singleton ツールの配列対応
+
+`search_web`, `read_url` 等の singleton ツールは `query` / `url` に**配列を渡せる**。配列を渡すと内部で並列実行され、`parallel_*` ツールと同じ挙動になる。用途に応じてどちらでも使える。
+
+### Jina MCP の全ツール（19種）と tool filtering
+
+Jina MCP は全体で19ツール。URL クエリパラメータで server-side filtering が可能:
+- `include_tools=read_url,search_web,parallel_read_url,parallel_search_web`（現在の構成）
+- 除外されたツールは MCP クライアントに登録されず、トークンを消費しない
+- `include_tags` / `exclude_tags` でタグ単位のフィルタリングも可能（`search`, `parallel`, `read`, `utility`, `rerank`）
+- 現在4ツールだけ有効なので、context 圧迫は最小限に抑えられている
+
+### 25k token 制限
+
+Claude Code, Claude Desktop, Cursor は MCP ツール応答に 25k token の固定制限を課す。これらのクライアントでは `read_url` / `parallel_read_url` で大型ページを取得すると比例_truncation が発生する。Hermes が該当するかは未確認。OpenAI Codex は `tool_output_token_limit` で設定可能。
+
+## parallel_search_web のユースケース検証
+
+### ユースケースA: 多言語比較（Steam Machine で検証）
+
+同じ話題を `hl: ja` / `hl: en` / `hl: zh-cn` で同時検索。結果:
+
+| 項目 | 日本語 | 英語 | 中国語 |
+|---|---|---|---|
+| メディアの中心 | 国内ゲームメディア | 欧米大手（IGN等） | 台湾・香港メディア |
+| ローカル価格 | 189,980円 | $1,049 | 8,180 HKD |
+| 公式ストア | ヒットせず | 上位ヒット | 上位ヒット |
+| レビュー | まとめ記事 | IGN本格レビュー | なし |
+| トーン | 中立〜好意的 | 中立（レビュー中心） | **批判的** |
+
+**所感:**
+- 言語ごとに情報源・トーン・ローカル文脈が明確に異なる。3回の `search_web` を順に呼ぶより往復コストが1/3
+- 多言語比較は `parallel_search_web` の最適ユースケースの一つ
+- `num` の件数が言語ごとにばらつく（日本語8件、英語7件、中国語11件）のは仕様（上限保証なし）
 
 ## 今後の検討事項
 
-- [ ] `parallel_search_web` の使い所（複数クエリ同時投げの実用性検証）
+- [x] `parallel_search_web` の使い所（複数クエリ同時投げの実用性検証）→ 多言語比較で有効性確認
+- [x] `search_web` の `query` に配列を渡した場合の挙動 → 公式ドキュメントで並列実行と確認
 - [ ] `read_url` で取得できないサイトがあるか（JavaScript 重視ページ等）
-- [ ] `search_web` の `query` に配列を渡した場合の挙動
-- [ ] Brave Search との比較（※実装上は Jina に統合済みなので比較不要とのこと）
-- [ ] MCP 経由の context 圧迫度合いの測定
+- [x] MCP 経由の context 圧迫度合い → tool filtering で4ツールだけ有効化済み、19ツール中最小構成
+- [ ] 25k token 制限が Hermes に適用されるか確認
+- [ ] ユースケースB（多角的リサーチ）, C（時系列比較）, D（異なる国の視点）の検証
